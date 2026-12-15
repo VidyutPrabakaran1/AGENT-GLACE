@@ -1,7 +1,6 @@
 ## LIBRARIES
 
-import ollama
-from ollama import Client
+import providers
 
 from rich.console import Console, Group
 from rich.rule import Rule
@@ -54,23 +53,9 @@ def write_config(path, value):
         console.print(Panel(f"Could not save configuration file '{path}': {e}", style="bold red"))
         return False
 
-def ollama_active_check(url="http://127.0.0.1:11434"):
-    try:
-        response = requests.get(url, timeout=5)
-        return response.status_code == 200
-
-    except requests.exceptions.RequestException:
-        return False
-
-if ollama_active_check():
-    pass
-else:
-    console.print(Panel("Could not connect to Ollama at http://127.0.0.1:11434. Start Ollama and try again.", style="bold red"))
+if not providers.check_available():
+    console.print(Panel(f"Could not connect to {providers.PROVIDER_NAME} at {providers.PROVIDER_HOST}. Start {providers.PROVIDER_NAME} and try again.", style="bold red"))
     sys.exit(1)
-
-client = ollama.Client(host='http://127.0.0.1:11434')
-
-MODEL_KEEP_ALIVE = os.environ.get('OLLAMA_KEEP_ALIVE', -1)
 script_dir = os.path.dirname(os.path.abspath(__file__))
 home = Path.home()
 
@@ -302,12 +287,11 @@ TRANSCRIPT:
 {transcript}"""
 
     try:
-        response = client.chat(
+        response = providers.chat(
             model=model_name,
             messages=[{'role': 'user', 'content': extraction_prompt}],
             stream=False,
-            options={'num_ctx': int(context_size)},
-            keep_alive=MODEL_KEEP_ALIVE
+            options={'num_ctx': int(context_size)}
         )
 
         summary = response['message']['content'].strip()
@@ -355,20 +339,14 @@ def get_char_budget_window(messages, max_chars):
 
     return sys_message + selected_hist
 
-def ollama_list_models(show=True):
+def list_models(show=True):
     try:
-        model_list_raw = client.list()
-    except (ollama.RequestError, ollama.ResponseError) as e:
-        console.print(Panel(f"Could not retrieve Ollama models: {e}", style="bold red"))
+        model_names = providers.list_models()
+    except providers.ProviderError as e:
+        console.print(Panel(f"Could not retrieve {providers.PROVIDER_NAME} models: {e}", style="bold red"))
         return None
-
-    model_names = [
-        model.get('model')
-        for model in model_list_raw.get('models', [])
-        if model.get('model')
-    ]
     if not model_names:
-        console.print(Panel("No installed Ollama models were found. Install a model and try again."))
+        console.print(Panel(f"No installed {providers.PROVIDER_NAME} models were found. Install a model and try again."))
     elif show:
         print()
         console.print(Panel(Markdown("**Available Models:**")))
@@ -379,31 +357,30 @@ def ollama_list_models(show=True):
 
 def start_chat_stream(**kwargs):
     try:
-        kwargs.setdefault('keep_alive', MODEL_KEEP_ALIVE)
-        return client.chat(**kwargs)
-    except (ollama.RequestError, ollama.ResponseError) as e:
-        report_ollama_chat_error(e)
+        return providers.chat(**kwargs)
+    except providers.ProviderError as e:
+        report_chat_error(e)
         return None
 
-def report_ollama_chat_error(error):
+def report_chat_error(error):
     message = str(error)
     if "model" in message.lower() and "not found" in message.lower():
         message += "\nThe selected model may have been removed. Use /model to choose another installed model."
-    console.print(Panel(f"Ollama request failed: {message}", style="bold red"))
+    console.print(Panel(f"{providers.PROVIDER_NAME} request failed: {message}", style="bold red"))
 
-def ollama_list_running():
+def list_running():
     try:
-        ps_list_raw = client.ps()
-    except (ollama.RequestError, ollama.ResponseError) as e:
-        console.print(Panel(f"Could not retrieve running Ollama models: {e}", style="bold red"))
+        running_names = providers.list_running()
+    except providers.ProviderError as e:
+        console.print(Panel(f"Could not retrieve running {providers.PROVIDER_NAME} models: {e}", style="bold red"))
         return
 
     print()
     console.print(Panel(Markdown("**Running Models:**")))
     print()
 
-    for model in ps_list_raw.get('models', []):
-        print(model.get('name'))
+    for name in running_names:
+        print(name)
 
 ## TOOLS
 
@@ -828,21 +805,20 @@ def get_image_context(file_path: str) -> str:
 
     try:
         image_data = base64.b64encode(Path(file_path).read_bytes()).decode()
-        response = client.chat(
+        response = providers.chat(
             model=vmodel_name,
             messages=[{
                 'role': 'user',
                 'content': 'Describe this image for an LLM',
                 'images': [image_data]
-            }],
-            keep_alive=MODEL_KEEP_ALIVE
+            }]
         )
         return response['message']['content']
     except FileNotFoundError:
         return f"Image file '{file_path}' was not found."
     except PermissionError:
         return f"Permission denied while reading image '{file_path}'."
-    except (ollama.RequestError, ollama.ResponseError) as e:
+    except providers.ProviderError as e:
         return (
             f"Could not analyze the image with vision model '{vmodel_name}': {e}. "
             "The model may have been removed or may not support images. "
@@ -855,7 +831,7 @@ def get_image_context(file_path: str) -> str:
 
 def configure_vision_model():
     current_model = read_config(vmodel_fl)
-    available_models = ollama_list_models()
+    available_models = list_models()
 
     if current_model:
         if available_models is not None and current_model not in available_models:
@@ -866,7 +842,7 @@ def configure_vision_model():
         console.print(Panel("Vision is currently disabled."))
 
     if available_models is None:
-        console.print(Panel("Ollama is unavailable. You can still disable vision or cancel; start Ollama to select a model."))
+        console.print(Panel(f"{providers.PROVIDER_NAME} is unavailable. You can still disable vision or cancel; start {providers.PROVIDER_NAME} to select a model."))
     elif not available_models:
         console.print(Panel("No installed models are available. Install a model before enabling vision."))
 
@@ -887,7 +863,7 @@ def configure_vision_model():
             return
 
         if available_models is None:
-            console.print(Panel("Could not verify that model because Ollama is unavailable. Start Ollama and try again."))
+            console.print(Panel(f"Could not verify that model because {providers.PROVIDER_NAME} is unavailable. Start {providers.PROVIDER_NAME} and try again."))
             return
 
         if selection in available_models:
@@ -1067,7 +1043,7 @@ def main_loop():
             console.print("Long-term memory save skipped.")
 
     model_name = read_config(model_config_fl)
-    available_models = ollama_list_models(show=False)
+    available_models = list_models(show=False)
     if available_models is None:
         return
     if model_name not in available_models:
@@ -1175,14 +1151,14 @@ def main_loop():
 
                 list_input = console.input("\nEnter Option (e.g., 1): ")
                 if list_input.lower() == "1":
-                    ollama_list_models()
+                    list_models()
                 elif list_input.lower() == "2":
-                    ollama_list_running()
+                    list_running()
 
                 continue
 
             elif user_input.lower() == "/model":
-                available_models = ollama_list_models()
+                available_models = list_models()
                 if not available_models:
                     continue
                 print()
@@ -1442,7 +1418,7 @@ def main_loop():
                     print()
                     console.print(Panel("RESPONSE INTERRUPTED", style="bold red"))
 
-                except ollama.ResponseError as e:
+                except providers.ProviderError as e:
                     error_text = str(e).lower()
                     if thinking_status and "think" in error_text and (
                         "not support" in error_text or "unsupported" in error_text
@@ -1451,11 +1427,7 @@ def main_loop():
                         thinking_status = False
                         console.print(Panel("This model does not support thinking. Turned thinking off; please retry your message.", style="bold red"))
                     else:
-                        report_ollama_chat_error(e)
-                    return None, []
-
-                except ollama.RequestError as e:
-                    report_ollama_chat_error(e)
+                        report_chat_error(e)
                     return None, []
 
                 console.print()
